@@ -967,8 +967,10 @@ export class EnterpriseTable {
     let geometry: Geometry | null = null;
 
     for (const [key, value] of Object.entries(row)) {
-      // Skip geometry WKB/SRID columns from attributes
-      if (shapeField && key.toLowerCase().startsWith(shapeField.toLowerCase())) {
+      // Skip the shape column and its WKB/SRID columns. Other stored columns
+      // can start with the same name (ShapeStdErrorE) and must be kept.
+      const shape = shapeField?.toLowerCase();
+      if (shape && [shape, `${shape}_wkb`, `${shape}_srid`].includes(key.toLowerCase())) {
         if (key.endsWith('_WKB') && value) {
           const sridKey = key.replace('_WKB', '_SRID');
           const srid = row[sridKey] as number | undefined;
