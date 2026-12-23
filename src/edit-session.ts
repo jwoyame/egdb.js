@@ -755,12 +755,7 @@ export class EditSession {
     await this.insertRow(addsTable, columns, params, values, id, source);
 
     // 2. Mark as deleted in D table
-    const deletesTable = `${schema}.${this.quoteId(`D${regId}`)}`;
-    const deleteSql = driver === 'sqlserver'
-      ? `INSERT INTO ${deletesTable} (SDE_STATE_ID, SDE_DELETES_ROW_ID, DELETED_AT) VALUES (@p0, @p1, @p2)`
-      : `INSERT INTO ${deletesTable} (sde_state_id, sde_deletes_row_id, deleted_at) VALUES ($1, $2, $3)`;
-
-    await this.connection.execute(deleteSql, [this.stateId, id, this.stateId]);
+    await this.markReplaced(tableInfo, id);
 
     // Track modified table for discard cleanup
     this.modifiedTables.add(regId);
@@ -1100,7 +1095,13 @@ export class EditSession {
       return null;
     }
 
-    await this.reverseOperation(operation);
+    try {
+      await this.reverseOperation(operation);
+    } catch (error) {
+      // Keep the entry so the same step can be tried again.
+      this.undoStack.push(operation);
+      throw error;
+    }
     this.redoStack.push(operation);
 
     return {
@@ -1123,7 +1124,13 @@ export class EditSession {
       return null;
     }
 
-    await this.reapplyOperation(operation);
+    try {
+      await this.reapplyOperation(operation);
+    } catch (error) {
+      // Keep the entry so the same step can be tried again.
+      this.redoStack.push(operation);
+      throw error;
+    }
     this.undoStack.push(operation);
 
     return {
@@ -1219,10 +1226,7 @@ export class EditSession {
             await this.reinsertToATable(tableInfo, op.objectId, merged, op.newGeometry ?? op.previousGeometry, op.srid);
 
             // Insert D table entry
-            const delSql = driver === 'sqlserver'
-              ? `INSERT INTO ${deletesTable} (SDE_STATE_ID, SDE_DELETES_ROW_ID, DELETED_AT) VALUES (@p0, @p1, @p2)`
-              : `INSERT INTO ${deletesTable} (sde_state_id, sde_deletes_row_id, deleted_at) VALUES ($1, $2, $3)`;
-            await this.connection.execute(delSql, [this.stateId, op.objectId, this.stateId]);
+            await this.markReplaced(tableInfo, op.objectId);
           }
         }
         break;
@@ -1242,6 +1246,51 @@ export class EditSession {
           await this.connection.execute(sql, [this.stateId, op.objectId, this.stateId]);
         }
         break;
+    }
+  }
+
+  /**
+   * Mark the earlier row as deleted after its replacement went into the A table.
+   * If that fails, the replacement is taken out again, so the feature is not
+   * shown twice and the edit can be tried again.
+   */
+  private async markReplaced(tableInfo: TableInfo, objectId: number): Promise<void> {
+    const regId = requireRegistrationId(tableInfo);
+    const sqlServer = this.connection.driver === 'sqlserver';
+    const schema = this.quoteId(tableInfo.schema);
+    const deletesTable = `${schema}.${this.quoteId(`D${regId}`)}`;
+
+    try {
+      await this.connection.execute(
+        sqlServer
+          ? `INSERT INTO ${deletesTable} (SDE_STATE_ID, SDE_DELETES_ROW_ID, DELETED_AT) VALUES (@p0, @p1, @p2)`
+          : `INSERT INTO ${deletesTable} (sde_state_id, sde_deletes_row_id, deleted_at) VALUES ($1, $2, $3)`,
+        [this.stateId, objectId, this.stateId]
+      );
+    } catch (error) {
+      try {
+        // The mark first: it may have been stored even though the call failed.
+        await this.connection.execute(
+          sqlServer
+            ? `DELETE FROM ${deletesTable} WHERE SDE_DELETES_ROW_ID = @p0 AND SDE_STATE_ID = @p1`
+            : `DELETE FROM ${deletesTable} WHERE sde_deletes_row_id = $1 AND sde_state_id = $2`,
+          [objectId, this.stateId]
+        );
+        const addsTable = `${schema}.${this.quoteId(`a${regId}`)}`;
+        await this.connection.execute(
+          sqlServer
+            ? `DELETE FROM ${addsTable} WHERE OBJECTID = @p0 AND SDE_STATE_ID = @p1`
+            : `DELETE FROM ${addsTable} WHERE objectid = $1 AND sde_state_id = $2`,
+          [objectId, this.stateId]
+        );
+      } catch (cleanupError) {
+        // Inside a transaction that already failed, the rollback removes the row.
+        this.geodatabase.logger.warn(
+          `Could not remove the new row for object ${objectId} in state ${this.stateId}`,
+          cleanupError
+        );
+      }
+      throw error;
     }
   }
 
