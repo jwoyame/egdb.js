@@ -520,6 +520,19 @@ export class EditSession {
     return result.length > 0;
   }
 
+  /** True when this session's state has marked the feature as deleted. */
+  private async markedDeleted(tableInfo: TableInfo, id: number): Promise<boolean> {
+    const regId = requireRegistrationId(tableInfo);
+    const deletesTable = `${this.quoteId(tableInfo.schema)}.${this.quoteId(`D${regId}`)}`;
+
+    const sql = this.connection.driver === 'sqlserver'
+      ? `SELECT 1 FROM ${deletesTable} WHERE SDE_DELETES_ROW_ID = @p0 AND SDE_STATE_ID = @p1`
+      : `SELECT 1 FROM ${deletesTable} WHERE sde_deletes_row_id = $1 AND sde_state_id = $2`;
+
+    const result = await this.connection.query(sql, [id, this.stateId]);
+    return result.length > 0;
+  }
+
   /** Update a row. With a `source`, the row changes only if the source row is still there. */
   private async updateRow(
     table: string,
@@ -689,6 +702,12 @@ export class EditSession {
         this.redoStack = [];
       }
       return result.success;
+    }
+
+    // The versioned view above is the saved version, so it still shows a feature
+    // that this session deleted. A mark with no new row means it is gone.
+    if (await this.markedDeleted(tableInfo, id)) {
+      return false;
     }
 
     // Feature is from base table or earlier state - use D+A approach. The new

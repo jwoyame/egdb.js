@@ -21,7 +21,7 @@ function wkb(): Buffer {
   return b;
 }
 
-function setup(opts: { inAdds: boolean; failOn?: RegExp[] }) {
+function setup(opts: { inAdds: boolean; failOn?: RegExp[]; deleted?: boolean }) {
   const failOn = [...(opts.failOn ?? [])];
   const writes: string[] = [];
   const connection = {
@@ -29,6 +29,7 @@ function setup(opts: { inAdds: boolean; failOn?: RegExp[] }) {
     async query(sql: string) {
       if (/INFORMATION_SCHEMA/.test(sql)) return [{ COLUMN_NAME: 'GDB_GEOMATTR_DATA', DATA_TYPE: 'varbinary' }];
       if (/parent_state_id/.test(sql)) return [{ state_id: 1 }];
+      if (/SELECT 1 FROM \[dbo\]\.\[D31\]/.test(sql)) return opts.deleted ? [{}] : [];
       if (/SELECT 1 FROM/.test(sql)) return opts.inAdds ? [{}] : [];
       // The lookup finds an earlier row in the base table.
       return /FROM \[dbo\]\.\[shp\]/.test(sql) ? [{ OBJECTID: 1, wkb: wkb(), srid: 2236 }] : [];
@@ -62,6 +63,12 @@ describe('a write that fails part way', () => {
       expect.stringMatching(/^DELETE FROM \[dbo\]\.\[a31\]/),
     ]);
     expect(session.undoCount).toBe(0);
+  });
+
+  it('does not update a feature this session deleted', async () => {
+    const { session, writes } = setup({ inAdds: false, deleted: true });
+    expect(await session.update('shp', 1, { VAL: 2 })).toBe(false);
+    expect(writes).toEqual([]);
   });
 
   it('reports the first error when the cleanup fails too', async () => {
