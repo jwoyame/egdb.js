@@ -12,7 +12,7 @@ import type { EnterpriseGeodatabase } from './enterprise-geodatabase';
 import { EnterpriseTable } from './enterprise-table';
 import { geometryToWkt, isValidGeometry, isWritableGeometry } from './parsers/geometry-writer';
 import { carryZM } from './parsers/shape-zm';
-import { findStoredShape, hasShapeData, SHAPE_DATA_COLUMN } from './stored-shape';
+import { findStoredShape, hasShapeData, SHAPE_DATA_COLUMN, type SourceRow } from './stored-shape';
 import { FieldType } from './types';
 import type { Feature, Geometry, VersionInfo, TableInfo } from './types';
 import { getStatesInRange } from './reconcile/find-ancestor';
@@ -284,7 +284,9 @@ export class EditSession {
    * gets no GDB_GEOMATTR_DATA, which would still describe the old shape.
    *
    * `wanted` is the shape the caller passed, or undefined to keep the current
-   * one. `param` is the placeholder for the WKT text, if one is needed.
+   * one. `param` is the placeholder for the WKT text, if one is needed. With a
+   * `source`, the column expressions read from it and the statement has to
+   * select from it.
    */
   private async shapeWrite(
     tableInfo: TableInfo,
@@ -294,7 +296,7 @@ export class EditSession {
     srid: number | undefined,
     param: string,
     context: string
-  ): Promise<{ columns: [string, string][]; values: string[]; isCurrentState: boolean }> {
+  ): Promise<{ columns: [string, string][]; values: string[]; isCurrentState: boolean; source?: SourceRow }> {
     const shape = this.quoteId(tableInfo.shapeFieldName!);
     const withData = await hasShapeData(this.connection, tableInfo);
     const data = this.quoteId(SHAPE_DATA_COLUMN);
@@ -305,10 +307,12 @@ export class EditSession {
       this.connection, tableInfo, objectId, this.stateId, this.stateChain ?? [], wanted, srid
     );
     if (source) {
-      const columns: [string, string][] = [[shape, source.column(shape)]];
-      if (withData) columns.push([data, source.column(data)]);
-      return { columns, values: [], isCurrentState: source.isCurrentState };
+      const columns: [string, string][] = [[shape, `src.${shape}`]];
+      if (withData) columns.push([data, `src.${data}`]);
+      return { columns, values: [], isCurrentState: source.isCurrentState, source };
     }
+    // The shape to keep was on a row a moment ago. Writing without it could store an empty shape.
+    if (wanted === undefined && this.connection.driver === 'sqlserver') throw this.shapeSourceGone(objectId);
 
     const geometry = carryZM(wanted ?? current, current);
     if (!geometry || !isWritableGeometry(geometry, context)) {
@@ -318,6 +322,29 @@ export class EditSession {
     const columns: [string, string][] = [[shape, `${fn}(${param}, ${srid ?? geometry.srid ?? 0})`]];
     if (withData) columns.push([data, 'NULL']);
     return { columns, values: [geometryToWkt(geometry)], isCurrentState: false };
+  }
+
+  private shapeSourceGone(objectId: number): Error {
+    return new Error(
+      `The row holding the shape of OBJECTID ${objectId} was moved or deleted during the write, `
+      + `for example by a compress. The shape was not written. Try the edit again.`
+    );
+  }
+
+  /** Insert one row. With a `source`, the row is written only if the source row is still there. */
+  private async insertRow(
+    table: string,
+    columns: string[],
+    params: string[],
+    values: unknown[],
+    objectId: number,
+    source?: SourceRow
+  ): Promise<void> {
+    const rows = source
+      ? `SELECT ${params.join(', ')} FROM ${source.from} WHERE ${source.where}`
+      : `VALUES (${params.join(', ')})`;
+    const result = await this.connection.execute(`INSERT INTO ${table} (${columns.join(', ')}) ${rows}`, values);
+    if (source && result.rowsAffected === 0) throw this.shapeSourceGone(objectId);
   }
 
   /**
@@ -493,6 +520,24 @@ export class EditSession {
     return result.length > 0;
   }
 
+  /** Update a row. With a `source`, the row changes only if the source row is still there. */
+  private async updateRow(
+    table: string,
+    setClauses: string[],
+    where: string,
+    values: unknown[],
+    objectId: number,
+    source?: SourceRow
+  ): Promise<{ rowsAffected: number }> {
+    const sql = source
+      ? `UPDATE t SET ${setClauses.join(', ')} FROM ${table} AS t CROSS JOIN ${source.from} `
+        + `WHERE ${where.replace(/\b(OBJECTID|SDE_STATE_ID)\b/g, 't.$1')} AND ${source.where}`
+      : `UPDATE ${table} SET ${setClauses.join(', ')} WHERE ${where}`;
+    const result = await this.connection.execute(sql, values);
+    if (source && result.rowsAffected === 0) throw this.shapeSourceGone(objectId);
+    return result;
+  }
+
   /**
    * Update a row that already exists in the A table for current state
    * Returns previous values for undo tracking
@@ -535,6 +580,8 @@ export class EditSession {
       paramIndex++;
     }
 
+    let source: SourceRow | undefined;
+
     // Handle geometry update if present. Lookup is case-insensitive so callers
     // can pass SHAPE/Shape/shape without knowing the on-disk column casing.
     const shapeAttrValue = shapeField ? findAttrCaseInsensitive(attributes, shapeField) : undefined;
@@ -546,6 +593,7 @@ export class EditSession {
       );
       // A match on this row itself means it already holds the shape.
       if (!write.isCurrentState) {
+        source = write.source;
         setClauses.push(...write.columns.map(([column, sql]) => `${column} = ${sql}`));
         values.push(...write.values);
         paramIndex += write.values.length;
@@ -569,13 +617,8 @@ export class EditSession {
     const idParam = driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`;
     const stateParam = driver === 'sqlserver' ? `@p${paramIndex + 1}` : `$${paramIndex + 2}`;
 
-    const sql = `
-      UPDATE ${addsTable}
-      SET ${setClauses.join(', ')}
-      WHERE OBJECTID = ${idParam} AND SDE_STATE_ID = ${stateParam}
-    `;
-
-    const result = await this.connection.execute(sql, values);
+    const where = `OBJECTID = ${idParam} AND SDE_STATE_ID = ${stateParam}`;
+    const result = await this.updateRow(addsTable, setClauses, where, values, id, source);
     return { success: result.rowsAffected > 0, previousAttributes };
   }
 
@@ -648,17 +691,10 @@ export class EditSession {
       return result.success;
     }
 
-    // Feature is from base table or earlier state - use D+A approach
+    // Feature is from base table or earlier state - use D+A approach. The new
+    // row goes in first, so a failed write leaves nothing marked as deleted.
 
-    // 1. Mark as deleted in D table
-    const deletesTable = `${schema}.${this.quoteId(`D${regId}`)}`;
-    const deleteSql = driver === 'sqlserver'
-      ? `INSERT INTO ${deletesTable} (SDE_STATE_ID, SDE_DELETES_ROW_ID, DELETED_AT) VALUES (@p0, @p1, @p2)`
-      : `INSERT INTO ${deletesTable} (sde_state_id, sde_deletes_row_id, deleted_at) VALUES ($1, $2, $3)`;
-
-    await this.connection.execute(deleteSql, [this.stateId, id, this.stateId]);
-
-    // 2. Insert updated row in A table (with same OBJECTID)
+    // 1. Insert updated row in A table (with same OBJECTID)
     const metadata = table.metadata;
 
     // Merge current attributes with updates
@@ -700,12 +736,14 @@ export class EditSession {
     const shapeOverride = shapeField
       ? (findAttrCaseInsensitive(attributes, shapeField) as Geometry | undefined)
       : undefined;
+    let source: SourceRow | undefined;
     if (shapeField) {
       const write = await this.shapeWrite(
         tableInfo, id, shapeOverride ?? undefined, current.geometry, options?.srid,
         driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`,
         'EditSession.insertNewStateRow'
       );
+      source = write.source;
       for (const [column, sql] of write.columns) {
         columns.push(column);
         params.push(sql);
@@ -714,12 +752,15 @@ export class EditSession {
       paramIndex += write.values.length;
     }
 
-    const insertSql = `
-      INSERT INTO ${addsTable} (${columns.join(', ')})
-      VALUES (${params.join(', ')})
-    `;
+    await this.insertRow(addsTable, columns, params, values, id, source);
 
-    await this.connection.execute(insertSql, values);
+    // 2. Mark as deleted in D table
+    const deletesTable = `${schema}.${this.quoteId(`D${regId}`)}`;
+    const deleteSql = driver === 'sqlserver'
+      ? `INSERT INTO ${deletesTable} (SDE_STATE_ID, SDE_DELETES_ROW_ID, DELETED_AT) VALUES (@p0, @p1, @p2)`
+      : `INSERT INTO ${deletesTable} (sde_state_id, sde_deletes_row_id, deleted_at) VALUES ($1, $2, $3)`;
+
+    await this.connection.execute(deleteSql, [this.stateId, id, this.stateId]);
 
     // Track modified table for discard cleanup
     this.modifiedTables.add(regId);
@@ -1173,15 +1214,15 @@ export class EditSession {
         } else {
           // Need D+A approach again
           {
+            // Insert A table entry with merged values
+            const merged = { ...op.previousAttributes!, ...op.newAttributes! };
+            await this.reinsertToATable(tableInfo, op.objectId, merged, op.newGeometry ?? op.previousGeometry, op.srid);
+
             // Insert D table entry
             const delSql = driver === 'sqlserver'
               ? `INSERT INTO ${deletesTable} (SDE_STATE_ID, SDE_DELETES_ROW_ID, DELETED_AT) VALUES (@p0, @p1, @p2)`
               : `INSERT INTO ${deletesTable} (sde_state_id, sde_deletes_row_id, deleted_at) VALUES ($1, $2, $3)`;
             await this.connection.execute(delSql, [this.stateId, op.objectId, this.stateId]);
-
-            // Insert A table entry with merged values
-            const merged = { ...op.previousAttributes!, ...op.newAttributes! };
-            await this.reinsertToATable(tableInfo, op.objectId, merged, op.newGeometry ?? op.previousGeometry, op.srid);
           }
         }
         break;
@@ -1236,6 +1277,7 @@ export class EditSession {
       paramIndex++;
     }
 
+    let source: SourceRow | undefined;
     // Handle geometry
     if (shapeField && geometry) {
       const write = await this.shapeWrite(
@@ -1244,6 +1286,7 @@ export class EditSession {
         'EditSession.applyChange (update)'
       );
       if (!write.isCurrentState) {
+        source = write.source;
         setClauses.push(...write.columns.map(([column, sql]) => `${column} = ${sql}`));
         values.push(...write.values);
         paramIndex += write.values.length;
@@ -1256,8 +1299,8 @@ export class EditSession {
     const oidParam = driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`;
     const stateParam = driver === 'sqlserver' ? `@p${paramIndex + 1}` : `$${paramIndex + 2}`;
 
-    const sql = `UPDATE ${addsTable} SET ${setClauses.join(', ')} WHERE OBJECTID = ${oidParam} AND SDE_STATE_ID = ${stateParam}`;
-    await this.connection.execute(sql, values);
+    const where = `OBJECTID = ${oidParam} AND SDE_STATE_ID = ${stateParam}`;
+    await this.updateRow(addsTable, setClauses, where, values, objectId, source);
   }
 
   /**
@@ -1306,6 +1349,7 @@ export class EditSession {
       paramIndex++;
     }
 
+    let source: SourceRow | undefined;
     // Handle geometry
     if (shapeField && geometry) {
       const write = await this.shapeWrite(
@@ -1313,6 +1357,7 @@ export class EditSession {
         driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`,
         'EditSession.applyChange (insert)'
       );
+      source = write.source;
       for (const [column, sql] of write.columns) {
         columns.push(column);
         params.push(sql);
@@ -1320,7 +1365,6 @@ export class EditSession {
       values.push(...write.values);
     }
 
-    const sql = `INSERT INTO ${addsTable} (${columns.join(', ')}) VALUES (${params.join(', ')})`;
-    await this.connection.execute(sql, values);
+    await this.insertRow(addsTable, columns, params, values, objectId, source);
   }
 }

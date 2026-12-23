@@ -44,11 +44,19 @@ export function sameShape(stored: Geometry, wanted: Geometry): boolean {
   });
 }
 
-export interface StoredShape {
+/**
+ * The row to copy from. The write statement must read it as a table named `src`,
+ * so that it writes nothing if the row has been moved or deleted by then. A
+ * subquery would write NULL instead.
+ */
+export interface SourceRow {
+  from: string;
+  where: string;
+}
+
+export interface StoredShape extends SourceRow {
   /** True when the row found is the one already written at `stateId`. */
   isCurrentState: boolean;
-  /** A scalar subquery reading one column of that row. */
-  column(quotedName: string): string;
 }
 
 /**
@@ -77,8 +85,8 @@ export async function findStoredShape(
   };
   const found = (table: string, state: number | null): StoredShape => ({
     isCurrentState: state === stateId,
-    column: (name) => `(SELECT ${name} FROM ${table} WHERE OBJECTID = ${objectId}`
-      + `${state === null ? '' : ` AND SDE_STATE_ID = ${state}`})`,
+    from: `${table} AS src`,
+    where: `src.OBJECTID = ${objectId}${state === null ? '' : ` AND src.SDE_STATE_ID = ${state}`}`,
   });
 
   if (states.length > 0) {

@@ -2,7 +2,7 @@
  * A rewritten row keeps its stored Z/M values and GDB_GEOMATTR_DATA.
  * Needs a scratch SQL Server; see tests/compress/db.ts for the EGDB_COMPRESS_* variables.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EditSession } from '../src/edit-session.js';
 import { EnterpriseTable } from '../src/enterprise-table.js';
 import { getStatesInRange } from '../src/reconcile/find-ancestor.js';
@@ -113,4 +113,77 @@ describe.skipIf(!HAVE_DB)('versioned rewrite of a stored shape', () => {
     await s.update('shp', 1, { VAL: 2 });
     expect((await stored(1)).wkt).toBe('LINESTRING EMPTY');
   });
+
+  describe('when the source row goes away before the write', () => {
+    const tables = ['a31', 'D31'];
+    const rows = async () => Promise.all(tables.map(async (t) => (await db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM dbo.${t};`))[0]!.n));
+
+    /** Run `change` just before the next statement that writes a row of a31. */
+    function beforeWrite(change: string) {
+      const execute = db.execute.bind(db);
+      const spy = vi.spyOn(db, 'execute').mockImplementation(async (sql, params) => {
+        if (/(INSERT INTO|UPDATE)\s+(\[dbo\]\.\[a31\]|t\b)/.test(sql)) {
+          spy.mockRestore();
+          await execute(change);
+        }
+        return execute(sql, params);
+      });
+      return spy;
+    }
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('fails a new row when the base row is deleted', async () => {
+      const { s } = await session(1);
+      beforeWrite('DELETE FROM dbo.shp;');
+      await expect(s.update('shp', 1, { VAL: 2 })).rejects.toThrow(/shape/i);
+      expect(await rows()).toEqual([0, 0]);
+    });
+
+    it('fails when a compress moves the row to the base table', async () => {
+      await (await session(1)).s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
+      await db.execute('DELETE FROM dbo.D31;');
+      const { s } = await session(2);
+      const table = (s as any).tableCache.get('shp');
+      const current = await read(table);
+      (s as any).getVersionedFeature = async () => current;
+      beforeWrite('DELETE FROM dbo.shp; INSERT INTO dbo.shp SELECT OBJECTID, VAL, Shape, GDB_GEOMATTR_DATA FROM dbo.a31; DELETE FROM dbo.a31;');
+      await expect(s.update('shp', 1, { VAL: 2 })).rejects.toThrow(/shape/i);
+      expect(await rows()).toEqual([0, 0]);
+    });
+
+    it('leaves a row of this state unchanged when its source is deleted', async () => {
+      const { s } = await session(1);
+      await s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
+      beforeWrite('DELETE FROM dbo.shp;');
+      await expect(s.update('shp', 1, { VAL: 3, Shape: line([[0, 0], [10.125, 0]]) })).rejects.toThrow(/shape/i);
+      expect((await stored(1)).wkt).toBe('LINESTRING (0 0 0, 12 0 0)');
+    });
+
+    it('fails an undo and a redo whose source is deleted', async () => {
+      const { s } = await session(1);
+      await s.update('shp', 1, { VAL: 2 });
+      await s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
+      beforeWrite('DELETE FROM dbo.shp;');
+      await expect(s.undo()).rejects.toThrow(/shape/i);
+      expect((await stored(1)).wkt).toBe('LINESTRING (0 0 0, 12 0 0)');
+
+      await db.execute(`DELETE FROM dbo.a31; DELETE FROM dbo.D31; INSERT INTO dbo.shp VALUES (1, 1, geometry::STGeomFromText('${LINE}', 2236), ${ATTR});`);
+      const other = (await session(1)).s;
+      await other.update('shp', 1, { VAL: 2 });
+      await other.undo();
+      beforeWrite('DELETE FROM dbo.shp;');
+      await expect(other.redo()).rejects.toThrow(/shape/i);
+      expect(await rows()).toEqual([0, 0]);
+    });
+
+    it('writes nothing inside a transaction the caller keeps open and commits', async () => {
+      const { s } = await session(1);
+      await db.withTransaction(async () => {
+        beforeWrite('DELETE FROM dbo.shp;');
+        await expect(s.update('shp', 1, { VAL: 2 })).rejects.toThrow(/shape/i);
+      });
+      expect(await rows()).toEqual([0, 0]);
+    });
+  });
+
 });
