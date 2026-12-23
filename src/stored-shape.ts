@@ -7,7 +7,6 @@
 import type { IDatabaseConnection } from './connections/connection';
 import { parseWkb } from './parsers/geometry-parser';
 import { mapPositions, zmLookup } from './parsers/shape-zm';
-import { getStatesInRange } from './reconcile/find-ancestor';
 import { getTableColumnsCached } from './reconcile/set-copy';
 import type { Geometry, TableInfo } from './types';
 import { buildIntegerList, validatePositiveInteger } from './utils/sql-helpers';
@@ -53,14 +52,15 @@ export interface StoredShape {
 }
 
 /**
- * The newest row of the feature, in the states leading to `stateId` or in the
- * base table, whose shape matches `wanted`. Without `wanted`, the newest row.
+ * The newest row of the feature, in `states` (the ones leading to `stateId`) or
+ * in the base table, whose shape matches `wanted`. Without `wanted`, the newest row.
  */
 export async function findStoredShape(
   connection: IDatabaseConnection,
   tableInfo: TableInfo,
   objectId: number,
   stateId: number,
+  states: number[],
   wanted?: Geometry,
   srid?: number,
 ): Promise<StoredShape | null> {
@@ -81,7 +81,6 @@ export async function findStoredShape(
       + `${state === null ? '' : ` AND SDE_STATE_ID = ${state}`})`,
   });
 
-  const states = await getStatesInRange(connection, stateId, 0);
   if (states.length > 0) {
     const adds = `${schema}.${quote(`a${tableInfo.registrationId}`)}`;
     const rows = await connection.query<{ state: number; wkb?: Buffer | null; srid?: number }>(

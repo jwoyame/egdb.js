@@ -15,6 +15,7 @@ import { carryZM } from './parsers/shape-zm';
 import { findStoredShape, hasShapeData, SHAPE_DATA_COLUMN } from './stored-shape';
 import { FieldType } from './types';
 import type { Feature, Geometry, VersionInfo, TableInfo } from './types';
+import { getStatesInRange } from './reconcile/find-ancestor';
 import { validatePositiveInteger } from './utils/sql-helpers';
 import { requireRegistrationId } from './utils/guards';
 import {
@@ -98,6 +99,8 @@ export class EditSession {
   private connection: IDatabaseConnection;
   private versionInfo: VersionInfo;
   private stateId: number;
+  /** The states leading to stateId, which never change; looked up on first use. */
+  private stateChain?: number[];
   /** Parent state at session start — used as the CAS predicate in save() */
   private parentStateId: number;
   /** sde_id used to acquire the state lock; null after release */
@@ -295,7 +298,12 @@ export class EditSession {
     const shape = this.quoteId(tableInfo.shapeFieldName!);
     const withData = await hasShapeData(this.connection, tableInfo);
     const data = this.quoteId(SHAPE_DATA_COLUMN);
-    const source = await findStoredShape(this.connection, tableInfo, objectId, this.stateId, carryZM(wanted, undefined), srid);
+    if (this.connection.driver === 'sqlserver') {
+      this.stateChain ??= await getStatesInRange(this.connection, this.stateId, 0);
+    }
+    const source = await findStoredShape(
+      this.connection, tableInfo, objectId, this.stateId, this.stateChain ?? [], wanted, srid
+    );
     if (source) {
       const columns: [string, string][] = [[shape, source.column(shape)]];
       if (withData) columns.push([data, source.column(data)]);

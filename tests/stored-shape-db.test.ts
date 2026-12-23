@@ -2,7 +2,7 @@
  * A rewritten row keeps its stored Z/M values and GDB_GEOMATTR_DATA.
  * Needs a scratch SQL Server; see tests/compress/db.ts for the EGDB_COMPRESS_* variables.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EditSession } from '../src/edit-session.js';
 import { EnterpriseTable } from '../src/enterprise-table.js';
 import { getStatesInRange } from '../src/reconcile/find-ancestor.js';
@@ -38,8 +38,9 @@ describe.skipIf(!HAVE_DB)('versioned rewrite of a stored shape', () => {
   });
 
   /** An edit session at one state, without the version and lock bookkeeping. */
-  function session(state: number) {
-    const table = new (EnterpriseTable as any)(db, info, () => getStatesInRange(db, state, 0));
+  async function session(state: number) {
+    const states = await getStatesInRange(db, state, 0);
+    const table = new (EnterpriseTable as any)(db, info, async () => states);
     table._metadata = { fields: [{ name: 'OBJECTID', type: 6 }, { name: 'VAL', type: 1 }, { name: 'Shape', type: 7 }] };
     const s = Object.create(EditSession.prototype);
     Object.assign(s, {
@@ -58,25 +59,25 @@ describe.skipIf(!HAVE_DB)('versioned rewrite of a stored shape', () => {
   const line = (coordinates: number[][]) => ({ type: 'LineString', coordinates, srid: 2236 });
 
   it('copies the shape and its extra data when only attributes change', async () => {
-    const { s } = session(1);
+    const { s } = await session(1);
     await s.update('shp', 1, { VAL: 2 });
     expect(await stored(1)).toEqual({ wkt: LINE, attr: ATTR });
   });
 
   it('keeps Z on a changed shape and drops the extra data that described the old one', async () => {
-    const { s } = session(1);
+    const { s } = await session(1);
     await s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
     expect(await stored(1)).toEqual({ wkt: 'LINESTRING (0 0 0, 12 0 0)', attr: null });
   });
 
   it('gets the earlier row back when a replay writes the earlier shape', async () => {
-    await session(1).s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
-    await session(2).s.update('shp', 1, { Shape: line([[0, 0], [10.125, 1e-11]]) });
+    await (await session(1)).s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
+    await (await session(2)).s.update('shp', 1, { Shape: line([[0, 0], [10.125, 1e-11]]) });
     expect(await stored(2)).toEqual({ wkt: LINE, attr: ATTR });
   });
 
   it('drops the extra data when a row already written in this state changes shape', async () => {
-    const { s } = session(1);
+    const { s } = await session(1);
     await s.update('shp', 1, { VAL: 2 });
     await s.update('shp', 1, { VAL: 3 });
     expect(await stored(1)).toEqual({ wkt: LINE, attr: ATTR });
@@ -85,7 +86,7 @@ describe.skipIf(!HAVE_DB)('versioned rewrite of a stored shape', () => {
   });
 
   it('restores the shape and extra data on session undo and redo', async () => {
-    const { s } = session(1);
+    const { s } = await session(1);
     await s.update('shp', 1, { VAL: 2 });
     await s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
     await s.undo();
@@ -94,9 +95,20 @@ describe.skipIf(!HAVE_DB)('versioned rewrite of a stored shape', () => {
     expect(await stored(1)).toEqual({ wkt: 'LINESTRING (0 0 0, 12 0 0)', attr: null });
   });
 
+  it('looks up the states of a session once', async () => {
+    const { s } = await session(1);
+    const query = vi.spyOn(db, 'query');
+    await s.update('shp', 1, { Shape: line([[0, 0], [12, 0]]) });
+    await s.update('shp', 1, { Shape: line([[0, 0], [13, 0]]) });
+    // Reads of the row walk the states with the table's own lookup, stubbed per session here.
+    const walks = query.mock.calls.filter(([sql]) => /parent_state_id/.test(sql)).length;
+    query.mockRestore();
+    expect(walks).toBe(1);
+  });
+
   it('leaves an empty shape empty', async () => {
     await db.execute(`UPDATE dbo.shp SET Shape = geometry::STGeomFromText('LINESTRING EMPTY', 2236);`);
-    const { s, table } = session(1);
+    const { s, table } = await session(1);
     expect((await read(table)).geometry.coordinates).toEqual([]);
     await s.update('shp', 1, { VAL: 2 });
     expect((await stored(1)).wkt).toBe('LINESTRING EMPTY');
