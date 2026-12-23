@@ -462,7 +462,7 @@ export class EnterpriseTable {
     const qSrid = this.quoteId(`${shapeField}_SRID`);
 
     const geomColumns = driver === 'sqlserver'
-      ? `${qShape}.STAsBinary() as ${qWkb}, ${qShape}.STSrid as ${qSrid}`
+      ? `${qShape}.AsBinaryZM() as ${qWkb}, ${qShape}.STSrid as ${qSrid}`
       : `ST_AsBinary(${qShape}) as ${qWkb}, ST_SRID(${qShape}) as ${qSrid}`;
 
     // Handle case where columns is * (can't combine with explicit geometry columns easily)

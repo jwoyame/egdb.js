@@ -25,4 +25,5 @@ export const DB_TEST_FILES = [
   'tests/post/trim-post.test.ts',
   'tests/rebase/rebase.test.ts',
   'tests/shared-connection-db.test.ts',
+  'tests/stored-shape-db.test.ts',
 ];

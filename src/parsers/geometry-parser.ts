@@ -7,6 +7,7 @@
 import type { Geometry as InternalGeometry, GeometryType } from "../types";
 import type { Geometry as GeoJSONGeometry } from "geojson";
 import { type Logger, consoleLogger } from "../logger";
+import { mapPositions, splitZM } from "./shape-zm";
 
 /**
  * Module-level logger used by the parser's "unsupported geometry" warnings.
@@ -37,103 +38,14 @@ export function setParserLogger(logger: Logger): void {
  */
 export function parseWkb(wkb: Buffer, srid?: number): InternalGeometry | null {
   if (!wkb || wkb.length < 5) return null;
+  const { geometry } = parseGeometryAtOffset(wkb, 0, srid);
+  return geometry && splitZM(geometry);
+}
 
-  let offset = 0;
-
-  // Byte order (1 = little endian, 0 = big endian)
-  const byteOrder = wkb.readUInt8(offset);
-  offset += 1;
-
-  const isLittleEndian = byteOrder === 1;
-
-  // Geometry type (with optional Z/M flags in high bits)
-  const geomType = isLittleEndian
-    ? wkb.readUInt32LE(offset)
-    : wkb.readUInt32BE(offset);
-  offset += 4;
-
-  // Parse type modifiers - WKB encodes dimension flags in two ways:
-  //
-  // 1. EWKB (PostGIS extended WKB) uses high bits:
-  //    - 0x20000000: has SRID
-  //    - 0x80000000: has Z coordinate
-  //    - 0x40000000: has M coordinate
-  //
-  // 2. ISO WKB uses type offsets (OGC 06-103r4):
-  //    - Base type 1-7 for 2D (Point=1, LineString=2, etc.)
-  //    - +1000 for Z (e.g., PointZ=1001)
-  //    - +2000 for M (e.g., PointM=2001)
-  //    - +3000 for ZM (e.g., PointZM=3001)
-  //
-  // We detect both formats: check high bits first, then fall back to type/1000
-  const hasEwkbSrid = (geomType & 0x20000000) !== 0;
-  const baseType = geomType & 0xff;
-  // EWKB Z flag OR ISO type 1xxx or 3xxx (odd thousands digit)
-  const hasZ =
-    (geomType & 0x80000000) !== 0 || ((geomType / 1000) | 0) % 2 === 1;
-  // EWKB M flag OR ISO type 2xxx or 3xxx (thousands digit >= 2)
-  const hasM = (geomType & 0x40000000) !== 0 || ((geomType / 1000) | 0) >= 2;
-
-  // Read SRID if EWKB
-  let parsedSrid = srid;
-  if (hasEwkbSrid) {
-    parsedSrid = isLittleEndian
-      ? wkb.readUInt32LE(offset)
-      : wkb.readUInt32BE(offset);
-    offset += 4;
-  }
-
-  const coordDims = 2 + (hasZ ? 1 : 0) + (hasM ? 1 : 0);
-
-  switch (baseType) {
-    case 1: // Point
-      return parsePoint(wkb, offset, isLittleEndian, coordDims, parsedSrid);
-    case 2: // LineString
-      return parseLineString(
-        wkb,
-        offset,
-        isLittleEndian,
-        coordDims,
-        parsedSrid,
-      );
-    case 3: // Polygon
-      return parsePolygon(wkb, offset, isLittleEndian, coordDims, parsedSrid);
-    case 4: // MultiPoint
-      return parseMultiPoint(
-        wkb,
-        offset,
-        isLittleEndian,
-        coordDims,
-        parsedSrid,
-      );
-    case 5: // MultiLineString
-      return parseMultiLineString(
-        wkb,
-        offset,
-        isLittleEndian,
-        coordDims,
-        parsedSrid,
-      );
-    case 6: // MultiPolygon
-      return parseMultiPolygon(
-        wkb,
-        offset,
-        isLittleEndian,
-        coordDims,
-        parsedSrid,
-      );
-    case 7: // GeometryCollection
-      return parseGeometryCollection(wkb, offset, isLittleEndian, parsedSrid);
-    case 8: // CircularString
-      return parseCircularStringWithOffset(wkb, offset, isLittleEndian, coordDims, parsedSrid).geometry;
-    case 9: // CompoundCurve
-      return parseCompoundCurveWithOffset(wkb, offset, isLittleEndian, parsedSrid).geometry;
-    case 10: // CurvePolygon
-      return parseCurvePolygonWithOffset(wkb, offset, isLittleEndian, parsedSrid).geometry;
-    default:
-      parserLogger.warn(`Unsupported geometry type: ${baseType}`);
-      return null;
-  }
+/** Positions with M but no Z become [x, y, NaN, m], so the fourth number is always M. */
+function placeM(geometry: InternalGeometry | null, mOnly: boolean): InternalGeometry | null {
+  if (!geometry || !mOnly) return geometry;
+  return mapPositions(geometry, (p) => (p.length === 3 ? [p[0]!, p[1]!, NaN, p[2]!] : p));
 }
 
 function readDouble(
@@ -176,7 +88,7 @@ function parsePoint(
 
   return {
     type: "Point",
-    coordinates: coord.length === 2 ? coord : coord.slice(0, 2),
+    coordinates: coord,
     srid,
   };
 }
@@ -199,7 +111,7 @@ function parseLineString(
       littleEndian,
       coordDims,
     );
-    coordinates.push(coord.length === 2 ? coord : coord.slice(0, 2));
+    coordinates.push(coord);
     offset = newOffset;
   }
 
@@ -233,7 +145,7 @@ function parsePolygon(
         littleEndian,
         coordDims,
       );
-      ring.push(coord.length === 2 ? coord : coord.slice(0, 2));
+      ring.push(coord);
       offset = newOffset;
     }
     coordinates.push(ring);
@@ -266,7 +178,7 @@ function parseMultiPoint(
       littleEndian,
       coordDims,
     );
-    coordinates.push(coord.length === 2 ? coord : coord.slice(0, 2));
+    coordinates.push(coord);
     offset = newOffset;
   }
 
@@ -302,7 +214,7 @@ function parseMultiLineString(
         littleEndian,
         coordDims,
       );
-      line.push(coord.length === 2 ? coord : coord.slice(0, 2));
+      line.push(coord);
       offset = newOffset;
     }
     coordinates.push(line);
@@ -345,7 +257,7 @@ function parseMultiPolygon(
           littleEndian,
           coordDims,
         );
-        ring.push(coord.length === 2 ? coord : coord.slice(0, 2));
+        ring.push(coord);
         offset = newOffset;
       }
       polygon.push(ring);
@@ -391,7 +303,7 @@ function parseCircularStringWithOffset(
   const coordinates: number[][] = [];
   for (let i = 0; i < numPoints; i++) {
     const { coord, newOffset } = readCoordinate(wkb, currentOffset, littleEndian, coordDims);
-    coordinates.push(coord.length === 2 ? coord : coord.slice(0, 2));
+    coordinates.push(coord);
     currentOffset = newOffset;
   }
   return { geometry: { type: "CircularString", coordinates, srid } as InternalGeometry, newOffset: currentOffset };
@@ -449,12 +361,15 @@ function parseGeometryAtOffset(
     : wkb.readUInt32BE(offset);
   offset += 4;
 
-  // See parseWkb() for explanation of EWKB vs ISO WKB type encoding
+  // Z and M are marked in one of two ways. PostGIS extended WKB sets the high
+  // bits (0x20000000 SRID, 0x80000000 Z, 0x40000000 M). ISO WKB, which SQL
+  // Server writes, adds 1000 for Z, 2000 for M and 3000 for both.
   const hasEwkbSrid = (geomType & 0x20000000) !== 0;
-  const baseType = geomType & 0xff;
-  const hasZ =
-    (geomType & 0x80000000) !== 0 || ((geomType / 1000) | 0) % 2 === 1;
-  const hasM = (geomType & 0x40000000) !== 0 || ((geomType / 1000) | 0) >= 2;
+  const code = geomType & 0x1fffffff;
+  const baseType = code % 1000;
+  const iso = (code / 1000) | 0;
+  const hasZ = (geomType & 0x80000000) !== 0 || iso === 1 || iso === 3;
+  const hasM = (geomType & 0x40000000) !== 0 || iso >= 2;
 
   let parsedSrid = srid;
   if (hasEwkbSrid) {
@@ -465,7 +380,18 @@ function parseGeometryAtOffset(
   }
 
   const coordDims = 2 + (hasZ ? 1 : 0) + (hasM ? 1 : 0);
+  const result = parseBody(wkb, offset, isLittleEndian, baseType, coordDims, parsedSrid);
+  return { ...result, geometry: placeM(result.geometry, hasM && !hasZ) };
+}
 
+function parseBody(
+  wkb: Buffer,
+  offset: number,
+  isLittleEndian: boolean,
+  baseType: number,
+  coordDims: number,
+  parsedSrid?: number,
+): { geometry: InternalGeometry | null; newOffset: number } {
   switch (baseType) {
     case 1: {
       // Point
@@ -562,7 +488,7 @@ function parseGeometryAtOffset(
       return result;
     }
     default:
-      parserLogger.warn(`Unsupported geometry type in collection: ${baseType}`);
+      parserLogger.warn(`Unsupported geometry type: ${baseType}`);
       return { geometry: null, newOffset: offset };
   }
 }
@@ -590,7 +516,7 @@ function parsePolygonWithOffset(
         littleEndian,
         coordDims,
       );
-      ring.push(coord.length === 2 ? coord : coord.slice(0, 2));
+      ring.push(coord);
       currentOffset = newOffset;
     }
     coordinates.push(ring);
@@ -626,7 +552,7 @@ function parseMultiLineStringWithOffset(
         littleEndian,
         coordDims,
       );
-      line.push(coord.length === 2 ? coord : coord.slice(0, 2));
+      line.push(coord);
       currentOffset = newOffset;
     }
     coordinates.push(line);
@@ -667,7 +593,7 @@ function parseMultiPolygonWithOffset(
           littleEndian,
           coordDims,
         );
-        ring.push(coord.length === 2 ? coord : coord.slice(0, 2));
+        ring.push(coord);
         currentOffset = newOffset;
       }
       polygon.push(ring);
@@ -707,21 +633,6 @@ function parseGeometryCollectionWithOffset(
     } as InternalGeometry,
     newOffset: currentOffset,
   };
-}
-
-function parseGeometryCollection(
-  wkb: Buffer,
-  offset: number,
-  littleEndian: boolean,
-  srid?: number,
-): InternalGeometry {
-  const { geometry } = parseGeometryCollectionWithOffset(
-    wkb,
-    offset,
-    littleEndian,
-    srid,
-  );
-  return geometry;
 }
 
 // =============================================================================

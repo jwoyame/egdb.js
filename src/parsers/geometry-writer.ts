@@ -4,6 +4,7 @@
 
 import type { Geometry, GeometryType, CoordinateGeometry, GeometryCollectionType, CompoundCurveType, CurvePolygonType, CurveSegment } from '../types';
 import { consoleLogger, type Logger } from '../logger';
+import { zmLookup } from './shape-zm';
 
 // Process-wide, mirroring setParserLogger in geometry-parser.ts (last-wins if
 // two connections configure different loggers).
@@ -166,39 +167,51 @@ export function isValidCurvePolygon(g: unknown): boolean {
   return true;
 }
 
-function positionsToWkt(coords: [number, number][]): string {
-  return coords.map(p => `${p[0]} ${p[1]}`).join(', ');
+/** Writes one position as WKT text. */
+type Format = (p: [number, number]) => string;
+
+function positionsToWkt(coords: [number, number][], at: Format): string {
+  return coords.map(at).join(', ');
 }
 
-function circularStringToWkt(g: { coordinates: [number, number][] }): string {
-  return `CIRCULARSTRING (${positionsToWkt(g.coordinates)})`;
+function circularStringToWkt(g: { coordinates: [number, number][] }, at: Format): string {
+  return `CIRCULARSTRING (${positionsToWkt(g.coordinates, at)})`;
 }
 
-function compoundCurveBodyToWkt(segs: CurveSegment[]): string {
+function compoundCurveBodyToWkt(segs: CurveSegment[], at: Format): string {
   return segs
     .map(seg =>
       seg.type === 'CircularString'
-        ? circularStringToWkt(seg)
+        ? circularStringToWkt(seg, at)
         // Bare parenthesised list -- NOT "LINESTRING (...)".
-        : `(${positionsToWkt(seg.coordinates)})`,
+        : `(${positionsToWkt(seg.coordinates, at)})`,
     )
     .join(', ');
 }
 
-function compoundCurveToWkt(g: CompoundCurveType): string {
-  return `COMPOUNDCURVE (${compoundCurveBodyToWkt(g.segments)})`;
+function compoundCurveToWkt(g: CompoundCurveType, at: Format): string {
+  return `COMPOUNDCURVE (${compoundCurveBodyToWkt(g.segments, at)})`;
 }
 
-function curvePolygonToWkt(g: CurvePolygonType): string {
+function curvePolygonToWkt(g: CurvePolygonType, at: Format): string {
   const rings = g.rings.map(ring => {
-    if (ring.type === 'CompoundCurve') return compoundCurveToWkt(ring);
-    if (ring.type === 'CircularString') return circularStringToWkt(ring);
-    return `(${positionsToWkt(ring.coordinates)})`;
+    if (ring.type === 'CompoundCurve') return compoundCurveToWkt(ring, at);
+    if (ring.type === 'CircularString') return circularStringToWkt(ring, at);
+    return `(${positionsToWkt(ring.coordinates, at)})`;
   });
   return `CURVEPOLYGON (${rings.join(', ')})`;
 }
 
 export function geometryToWkt(geometry: Geometry): string {
+  const zmOf = zmLookup(geometry.zm);
+  return toWkt(geometry, (p) => {
+    const [z, m] = zmOf(p);
+    if (m !== null) return `${p[0]} ${p[1]} ${z ?? 'NULL'} ${m}`;
+    return z !== null ? `${p[0]} ${p[1]} ${z}` : `${p[0]} ${p[1]}`;
+  });
+}
+
+function toWkt(geometry: Geometry, at: Format): string {
   const type = geometry.type;
 
   // Handle GeometryCollection separately
@@ -210,7 +223,7 @@ export function geometryToWkt(geometry: Geometry): string {
     // valid") and aborts the whole write (e.g. a parcel merge that touches an
     // empty-Shape line).
     if (geomCollection.geometries.length === 0) return 'GEOMETRYCOLLECTION EMPTY';
-    const wktParts = geomCollection.geometries.map(g => geometryToWkt(g));
+    const wktParts = geomCollection.geometries.map(g => toWkt(g, at));
     return `GEOMETRYCOLLECTION (${wktParts.join(', ')})`;
   }
 
@@ -221,12 +234,12 @@ export function geometryToWkt(geometry: Geometry): string {
   if (type === 'CompoundCurve') {
     const segs = (geometry as CompoundCurveType).segments;
     if (!segs?.length) return 'COMPOUNDCURVE EMPTY';
-    return compoundCurveToWkt(geometry as CompoundCurveType);
+    return compoundCurveToWkt(geometry as CompoundCurveType, at);
   }
   if (type === 'CurvePolygon') {
     const rings = (geometry as CurvePolygonType).rings;
     if (!rings?.length) return 'CURVEPOLYGON EMPTY';
-    return curvePolygonToWkt(geometry as CurvePolygonType);
+    return curvePolygonToWkt(geometry as CurvePolygonType, at);
   }
 
   // For coordinate-based geometries
@@ -243,92 +256,58 @@ export function geometryToWkt(geometry: Geometry): string {
 
   switch (type) {
     case 'Point':
-      return pointToWkt(coords as [number, number]);
+      return pointToWkt(coords as [number, number], at);
 
     case 'MultiPoint':
-      return multiPointToWkt(coords as [number, number][]);
+      return multiPointToWkt(coords as [number, number][], at);
 
     case 'LineString':
-      return lineStringToWkt(coords as [number, number][]);
+      return lineStringToWkt(coords as [number, number][], at);
 
     case 'MultiLineString':
-      return multiLineStringToWkt(coords as [number, number][][]);
+      return multiLineStringToWkt(coords as [number, number][][], at);
 
     case 'Polygon':
-      return polygonToWkt(coords as [number, number][][]);
+      return polygonToWkt(coords as [number, number][][], at);
 
     case 'MultiPolygon':
-      return multiPolygonToWkt(coords as [number, number][][][]);
+      return multiPolygonToWkt(coords as [number, number][][][], at);
 
     case 'CircularString':
-      return circularStringToWkt({ coordinates: coords as [number, number][] });
+      return circularStringToWkt({ coordinates: coords as [number, number][] }, at);
 
     default:
       throw new Error(`Unsupported geometry type for WKT conversion: ${type}`);
   }
 }
 
-/**
- * Format a coordinate pair
- */
-function coordToWkt(coord: [number, number]): string {
-  return `${coord[0]} ${coord[1]}`;
+function ringToWkt(ring: [number, number][], at: Format): string {
+  return `(${positionsToWkt(ring, at)})`;
 }
 
-/**
- * Format a ring (array of coordinates)
- */
-function ringToWkt(ring: [number, number][]): string {
-  return `(${ring.map(coordToWkt).join(', ')})`;
+function pointToWkt(coords: [number, number], at: Format): string {
+  return `POINT (${at(coords)})`;
 }
 
-/**
- * Point to WKT
- */
-function pointToWkt(coords: [number, number]): string {
-  return `POINT (${coordToWkt(coords)})`;
+function multiPointToWkt(coords: [number, number][], at: Format): string {
+  return `MULTIPOINT (${coords.map(c => `(${at(c)})`).join(', ')})`;
 }
 
-/**
- * MultiPoint to WKT
- */
-function multiPointToWkt(coords: [number, number][]): string {
-  const points = coords.map(c => `(${coordToWkt(c)})`).join(', ');
-  return `MULTIPOINT (${points})`;
+function lineStringToWkt(coords: [number, number][], at: Format): string {
+  return `LINESTRING ${ringToWkt(coords, at)}`;
 }
 
-/**
- * LineString to WKT
- */
-function lineStringToWkt(coords: [number, number][]): string {
-  return `LINESTRING ${ringToWkt(coords)}`;
+function multiLineStringToWkt(coords: [number, number][][], at: Format): string {
+  return `MULTILINESTRING (${coords.map(r => ringToWkt(r, at)).join(', ')})`;
 }
 
-/**
- * MultiLineString to WKT
- */
-function multiLineStringToWkt(coords: [number, number][][]): string {
-  const lines = coords.map(ringToWkt).join(', ');
-  return `MULTILINESTRING (${lines})`;
+function polygonToWkt(coords: [number, number][][], at: Format): string {
+  return `POLYGON (${coords.map(r => ringToWkt(r, at)).join(', ')})`;
 }
 
-/**
- * Polygon to WKT
- */
-function polygonToWkt(coords: [number, number][][]): string {
-  const rings = coords.map(ringToWkt).join(', ');
-  return `POLYGON (${rings})`;
-}
-
-/**
- * MultiPolygon to WKT
- */
-function multiPolygonToWkt(coords: [number, number][][][]): string {
-  const polygons = coords.map(poly => {
-    const rings = poly.map(ringToWkt).join(', ');
-    return `(${rings})`;
-  }).join(', ');
-  return `MULTIPOLYGON (${polygons})`;
+function multiPolygonToWkt(coords: [number, number][][][], at: Format): string {
+  const polygons = coords.map(poly => `(${poly.map(r => ringToWkt(r, at)).join(', ')})`);
+  return `MULTIPOLYGON (${polygons.join(', ')})`;
 }
 
 /**

@@ -187,6 +187,14 @@ export interface TableMetadata {
   spatialReference?: SpatialReference;
 }
 
+/**
+ * Z and M values of a geometry whose positions are [x, y]. `z` and `m` when
+ * every position has the same value, otherwise one [x, y, z, m] per position.
+ */
+export type ShapeZM =
+  | { z?: number; m?: number }
+  | { v: [number, number, number | null, number | null][] };
+
 /** Coordinate-based geometry types.
  *
  * CompoundCurve and CurvePolygon are excluded: they carry `segments` / `rings`
@@ -204,6 +212,7 @@ export interface CoordinateGeometry {
   coordinates: unknown;
   bbox?: [number, number, number, number];
   srid?: number;
+  zm?: ShapeZM;
 }
 
 /** GeometryCollection object */
@@ -212,6 +221,7 @@ export interface GeometryCollectionType {
   geometries: Geometry[];
   bbox?: [number, number, number, number];
   srid?: number;
+  zm?: ShapeZM;
 }
 
 /** One run of a CompoundCurve: an arc, or a straight run of positions. */
@@ -225,6 +235,7 @@ export interface CompoundCurveType {
   segments: CurveSegment[];
   bbox?: [number, number, number, number];
   srid?: number;
+  zm?: ShapeZM;
 }
 
 /** A polygon whose rings may contain arcs. Ring 0 is the exterior. */
@@ -233,6 +244,7 @@ export interface CurvePolygonType {
   rings: Array<CompoundCurveType | CurveSegment>;
   bbox?: [number, number, number, number];
   srid?: number;
+  zm?: ShapeZM;
 }
 
 /** Geometry object (union of coordinate-based, curve and collection types) */

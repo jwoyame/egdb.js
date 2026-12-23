@@ -44,6 +44,8 @@ export type {
   CompressResult,
 } from './types';
 
+export type { ShapeZM } from './types';
+
 // Enums
 export { FieldType } from './types';
 

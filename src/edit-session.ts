@@ -11,6 +11,8 @@ import type { IDatabaseConnection } from './connections/connection';
 import type { EnterpriseGeodatabase } from './enterprise-geodatabase';
 import { EnterpriseTable } from './enterprise-table';
 import { geometryToWkt, isValidGeometry, isWritableGeometry } from './parsers/geometry-writer';
+import { carryZM } from './parsers/shape-zm';
+import { findStoredShape, hasShapeData, SHAPE_DATA_COLUMN } from './stored-shape';
 import { FieldType } from './types';
 import type { Feature, Geometry, VersionInfo, TableInfo } from './types';
 import { validatePositiveInteger } from './utils/sql-helpers';
@@ -273,6 +275,44 @@ export class EditSession {
   }
 
   /**
+   * How to write the shape of a row that replaces or restores a feature. An
+   * earlier row with the same shape is copied, so Z, M and GDB_GEOMATTR_DATA
+   * come back as stored. A new shape keeps the Z and M of the replaced one and
+   * gets no GDB_GEOMATTR_DATA, which would still describe the old shape.
+   *
+   * `wanted` is the shape the caller passed, or undefined to keep the current
+   * one. `param` is the placeholder for the WKT text, if one is needed.
+   */
+  private async shapeWrite(
+    tableInfo: TableInfo,
+    objectId: number,
+    wanted: Geometry | undefined,
+    current: Geometry | null | undefined,
+    srid: number | undefined,
+    param: string,
+    context: string
+  ): Promise<{ columns: [string, string][]; values: string[]; isCurrentState: boolean }> {
+    const shape = this.quoteId(tableInfo.shapeFieldName!);
+    const withData = await hasShapeData(this.connection, tableInfo);
+    const data = this.quoteId(SHAPE_DATA_COLUMN);
+    const source = await findStoredShape(this.connection, tableInfo, objectId, this.stateId, carryZM(wanted, undefined), srid);
+    if (source) {
+      const columns: [string, string][] = [[shape, source.column(shape)]];
+      if (withData) columns.push([data, source.column(data)]);
+      return { columns, values: [], isCurrentState: source.isCurrentState };
+    }
+
+    const geometry = carryZM(wanted ?? current, current);
+    if (!geometry || !isWritableGeometry(geometry, context)) {
+      return { columns: [], values: [], isCurrentState: false };
+    }
+    const fn = this.connection.driver === 'sqlserver' ? 'geometry::STGeomFromText' : 'ST_GeomFromText';
+    const columns: [string, string][] = [[shape, `${fn}(${param}, ${srid ?? geometry.srid ?? 0})`]];
+    if (withData) columns.push([data, 'NULL']);
+    return { columns, values: [geometryToWkt(geometry)], isCurrentState: false };
+  }
+
+  /**
    * Allocate the next OBJECTID from the i-table
    */
   private async allocateNextObjectId(tableInfo: TableInfo): Promise<number> {
@@ -491,18 +531,18 @@ export class EditSession {
     // can pass SHAPE/Shape/shape without knowing the on-disk column casing.
     const shapeAttrValue = shapeField ? findAttrCaseInsensitive(attributes, shapeField) : undefined;
     if (shapeField && shapeAttrValue) {
-      const geometry = shapeAttrValue as Geometry;
-      if (isWritableGeometry(geometry, 'EditSession.update (row already in adds)')) {
-        const srid = options?.srid ?? geometry.srid ?? 0;
-        const wkt = geometryToWkt(geometry);
-
-        if (driver === 'sqlserver') {
-          setClauses.push(`${this.quoteId(shapeField)} = geometry::STGeomFromText(@p${paramIndex}, ${srid})`);
-        } else {
-          setClauses.push(`${this.quoteId(shapeField)} = ST_GeomFromText($${paramIndex + 1}, ${srid})`);
-        }
-        values.push(wkt);
-        paramIndex++;
+      const write = await this.shapeWrite(
+        tableInfo, id, shapeAttrValue as Geometry, current.geometry, options?.srid,
+        driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`,
+        'EditSession.update (row already in adds)'
+      );
+      // A match on this row itself means it already holds the shape.
+      if (!write.isCurrentState) {
+        setClauses.push(...write.columns.map(([column, sql]) => `${column} = ${sql}`));
+        values.push(...write.values);
+        paramIndex += write.values.length;
+      } else if (setClauses.length === 0) {
+        setClauses.push(`${this.quoteId(shapeField)} = ${this.quoteId(shapeField)}`);
       }
     }
 
@@ -591,7 +631,7 @@ export class EditSession {
           previousAttributes: result.previousAttributes,
           previousGeometry: current.geometry,
           newAttributes: { ...attributes },
-          newGeometry: (attributes[tableInfo.shapeFieldName!] as Geometry) ?? null,
+          newGeometry: carryZM((attributes[tableInfo.shapeFieldName!] as Geometry) ?? null, current.geometry),
           wasInAddsTable: true,
           srid: options?.srid,
         });
@@ -652,20 +692,18 @@ export class EditSession {
     const shapeOverride = shapeField
       ? (findAttrCaseInsensitive(attributes, shapeField) as Geometry | undefined)
       : undefined;
-    const geometry = shapeOverride ?? current.geometry;
-    if (shapeField && geometry && isWritableGeometry(geometry, 'EditSession.insertNewStateRow')) {
-      const srid = options?.srid ?? geometry.srid ?? 0;
-      const wkt = geometryToWkt(geometry);
-
-      columns.push(this.quoteId(shapeField));
-      if (driver === 'sqlserver') {
-        params.push(`geometry::STGeomFromText(@p${paramIndex}, ${srid})`);
-        values.push(wkt);
-      } else {
-        params.push(`ST_GeomFromText($${paramIndex + 1}, ${srid})`);
-        values.push(wkt);
+    if (shapeField) {
+      const write = await this.shapeWrite(
+        tableInfo, id, shapeOverride ?? undefined, current.geometry, options?.srid,
+        driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`,
+        'EditSession.insertNewStateRow'
+      );
+      for (const [column, sql] of write.columns) {
+        columns.push(column);
+        params.push(sql);
       }
-      paramIndex++;
+      values.push(...write.values);
+      paramIndex += write.values.length;
     }
 
     const insertSql = `
@@ -686,7 +724,7 @@ export class EditSession {
       previousAttributes: { ...current.attributes },
       previousGeometry: current.geometry,
       newAttributes: { ...attributes },
-      newGeometry: (attributes[shapeField!] as Geometry) ?? null,
+      newGeometry: carryZM((attributes[shapeField!] as Geometry) ?? null, current.geometry),
       wasInAddsTable: false, // Was not in A table before, now has D+A entries
       srid: options?.srid,
     });
@@ -1191,17 +1229,17 @@ export class EditSession {
     }
 
     // Handle geometry
-    if (shapeField && geometry && isWritableGeometry(geometry, 'EditSession.applyChange (update)')) {
-      const geomSrid = srid ?? geometry.srid ?? 0;
-      const wkt = geometryToWkt(geometry);
-
-      if (driver === 'sqlserver') {
-        setClauses.push(`${this.quoteId(shapeField)} = geometry::STGeomFromText(@p${paramIndex}, ${geomSrid})`);
-      } else {
-        setClauses.push(`${this.quoteId(shapeField)} = ST_GeomFromText($${paramIndex + 1}, ${geomSrid})`);
+    if (shapeField && geometry) {
+      const write = await this.shapeWrite(
+        tableInfo, objectId, geometry, undefined, srid,
+        driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`,
+        'EditSession.applyChange (update)'
+      );
+      if (!write.isCurrentState) {
+        setClauses.push(...write.columns.map(([column, sql]) => `${column} = ${sql}`));
+        values.push(...write.values);
+        paramIndex += write.values.length;
       }
-      values.push(wkt);
-      paramIndex++;
     }
 
     if (setClauses.length === 0) return;
@@ -1261,17 +1299,17 @@ export class EditSession {
     }
 
     // Handle geometry
-    if (shapeField && geometry && isWritableGeometry(geometry, 'EditSession.applyChange (insert)')) {
-      const geomSrid = srid ?? geometry.srid ?? 0;
-      const wkt = geometryToWkt(geometry);
-
-      columns.push(this.quoteId(shapeField));
-      if (driver === 'sqlserver') {
-        params.push(`geometry::STGeomFromText(@p${paramIndex}, ${geomSrid})`);
-      } else {
-        params.push(`ST_GeomFromText($${paramIndex + 1}, ${geomSrid})`);
+    if (shapeField && geometry) {
+      const write = await this.shapeWrite(
+        tableInfo, objectId, geometry, undefined, srid,
+        driver === 'sqlserver' ? `@p${paramIndex}` : `$${paramIndex + 1}`,
+        'EditSession.applyChange (insert)'
+      );
+      for (const [column, sql] of write.columns) {
+        columns.push(column);
+        params.push(sql);
       }
-      values.push(wkt);
+      values.push(...write.values);
     }
 
     const sql = `INSERT INTO ${addsTable} (${columns.join(', ')}) VALUES (${params.join(', ')})`;
