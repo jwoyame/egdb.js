@@ -19,6 +19,7 @@ export const DB_TEST_FILES = [
   'tests/compress/property.test.ts',
   'tests/compress/rootfix.test.ts',
   'tests/compress/structural-bugs.test.ts',
+  'tests/edit-session-retry-db.test.ts',
   'tests/integration.test.ts',
   'tests/integration-concurrency.test.ts',
   'tests/post-base-shadow.test.ts',
